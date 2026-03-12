@@ -1,62 +1,122 @@
 # FX Rate Lookup Agent
 
-A Claude-powered agent that automatically fetches historical exchange rates and applies them to Bosch invoice charges, eliminating the highest-risk manual step in the Bosch invoicing workflow.
+A Claude AI agent that automatically fetches historical exchange rates for Bosch invoice charges and converts all foreign-currency amounts to USD, replacing the manual Oanda lookup process.
 
-## Problem (Project Umbra)
+Part of the [Project Umbra](https://github.com/garyhe231/UmbraDashboard) freight automation suite.
 
-For every Bosch shipment with foreign-currency charges, operators must:
-1. Go to Oanda manually
-2. Enter the currency pair
-3. Select the pickup date
-4. Copy the rate
-5. Manually compute each charge conversion
+---
 
-This is the highest-risk manual step — using the wrong date or a stale rate creates invoice disputes.
+## The Problem
 
-## What it does
+Bosch invoices contain charges in multiple currencies (EUR, JPY, CNY, etc.) that must be converted to USD using the ECB rate on the shipment's pickup date. Operators look these up manually in Oanda one-by-one — entering the currency pair, selecting the date, copying the rate, and manually computing each charge conversion. This is the highest-risk manual step in the Bosch workflow: using the wrong date or a stale rate creates invoice disputes.
 
-1. **Load manifest** — identifies all shipments needing FX lookups, grouped by currency pair + date
-2. **Fetch rates** — pulls historical rates from frankfurter.app (ECB data, same source as Oanda) for each unique pair+date combination — minimizing API calls
-3. **Weekend adjustment** — automatically shifts weekend pickup dates to the nearest prior weekday (ECB doesn't publish on weekends)
-4. **Apply rates** — converts all foreign-currency charges to USD for every shipment
-5. **Export report** — writes a full charge-level CSV and a resolved JSON file
+---
 
-## Currencies supported
+## What It Does
 
-EUR, JPY, CNY, MXN, CAD, INR, GBP, AUD, CHF → USD (and any pair supported by ECB/frankfurter.app)
+Five tools run in sequence:
 
-## Requirements
+| Step | Tool | Output |
+|---|---|---|
+| 1 | `load_manifest` | Shipments with pending FX lookups, currency pairs needed, pickup dates |
+| 2 | `lookup_fx_rate` | Historical rate for a currency pair on a specific date (with in-memory caching) |
+| 3 | `apply_fx_rates` | Applies the looked-up rate to all charges for a shipment, writes USD totals back to manifest |
+| 4 | `save_results` | Persists completed shipments to `output/fx_resolved_shipments.json` |
+| 5 | `export_fx_report` | Writes full per-charge CSV report with rates, sources, and USD amounts |
+
+---
+
+## Rate Source
+
+Rates are fetched from **[frankfurter.app](https://frankfurter.app)** — a free, public ECB data mirror. This is the same underlying data source that Oanda uses.
+
+Lookup priority for each pair + date:
+1. Historical rate for the exact pickup date (`/YYYY-MM-DD?from=X&to=Y`)
+2. Latest available rate as fallback (`/latest?from=X&to=Y`)
+3. Deterministic mock rates for offline testing
+
+---
+
+## Weekend Handling
+
+FX markets are closed on weekends. Pickup dates that fall on Saturday shift to the prior Friday; Sunday shifts to the prior Friday. This matches the ECB/Oanda convention.
+
+---
+
+## Caching
+
+Rates are cached in-memory by `(base, quote, effective_date)`. If the same currency pair and date appears on multiple shipments in a batch, the API is called only once.
+
+---
+
+## Supported Currencies
+
+EUR, JPY, CNY, MXN, CAD, INR, GBP, AUD, CHF → USD, plus any pair supported by the ECB/frankfurter.app.
+
+---
+
+## Output Files
 
 ```
-pip install anthropic
+output/
+├── fx_rate_report.csv              # Per-charge breakdown with rates, sources, and USD amounts
+└── fx_resolved_shipments.json      # Structured shipment data with all FX fields resolved
 ```
 
-No API key needed for FX data — uses the free frankfurter.app ECB data mirror.
-AWS credentials with Bedrock access, or set `ANTHROPIC_API_KEY`.
+### `fx_rate_report.csv` columns
+`flex_id`, `invoice_number`, `pickup_date`, `currency_pair`, `fx_rate`, `fx_source`, `charge_desc`, `amount_foreign`, `currency`, `amount_usd`
+
+---
 
 ## Usage
 
+### Requirements
+
 ```bash
-# Generate mock data + run agent
+pip3 install anthropic
+```
+
+No additional dependencies — uses Python's built-in `urllib` for HTTP requests. No API key needed for FX data.
+
+### Run (generate mock data + run agent)
+
+```bash
 python3 run.py
-
-# Generate mock data only
-python3 run.py --mock
-
-# Run agent only (data must exist)
-python3 run.py --agent
 ```
 
-## Output
+### Other modes
 
-- `output/fx_resolved_shipments.json` — all shipments with applied rates and USD amounts
-- `output/fx_rate_report.csv` — charge-level detail: foreign amount, rate, source, USD amount
+```bash
+python3 run.py --mock    # generate mock shipments with foreign charges only
+python3 run.py --agent   # run agent only (data/manifest.json must exist)
+```
 
-## Project structure
+---
+
+## Mock Data
+
+`mock_data.py` generates `data/manifest.json` with ~10 Bosch shipments, each with multiple charge lines in currencies including EUR, JPY, CNY, MXN, CAD, INR. FX rates start as `null` and are resolved by the agent.
+
+---
+
+## Project Structure
 
 ```
-agent.py      — Claude tool-use agent loop
-tools.py      — load_manifest, lookup_fx_rate, apply_fx_rates, save_results, export_fx_report
-mock_data.py  — generates 10 fake Bosch shipments across 6 currency pairs
-run.py        — entry point
+FXRateAgent/
+├── agent.py        # Claude tool-use loop (Anthropic SDK / AWS Bedrock)
+├── tools.py        # 5 tool implementations + frankfurter.app integration
+├── mock_data.py    # Generates data/manifest.json with multi-currency charges
+└── run.py          # Entry point with --mock / --agent flags
 ```
+
+---
+
+## Auth
+
+Uses AWS Bedrock by default (no API key needed if AWS credentials are configured). Set `ANTHROPIC_API_KEY` to use the Anthropic API directly instead.
+
+---
+
+## Dashboard
+
+This agent is integrated into the [Project Umbra Dashboard](https://github.com/garyhe231/UmbraDashboard). The dashboard reads `output/fx_rate_report.csv` and shows shipment count, charge line count, unique rates fetched, total USD converted, and a breakdown by currency pair.
